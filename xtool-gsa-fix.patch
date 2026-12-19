@@ -1,8 +1,8 @@
 diff --git a/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift b/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
-index 07a023b..0f5025f 100644
+index 07a023b..fd0dd0b 100644
 --- a/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
 +++ b/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
-@@ -152,7 +152,33 @@ public struct ADIDataProvider: AnisetteDataProvider {
+@@ -152,7 +152,30 @@ public struct ADIDataProvider: AnisetteDataProvider {
  
      private func clientInfo() async throws -> ClientInfoWithUserAgent {
          if let clientInfo = _clientInfo.value { return clientInfo }
@@ -27,9 +27,6 @@ index 07a023b..0f5025f 100644
 +        if let override = env["XTL_CLIENT_INFO"], !override.isEmpty {
 +            sanitized = override
 +        }
-+        FileHandle.standardError.write(Data(
-+            "[xtool] client-info: \(sanitized)\n".utf8
-+        ))
 +        let clientInfo = ClientInfoWithUserAgent(
 +            clientInfo: sanitized,
 +            akdUserAgent: env["XTL_USER_AGENT"] ?? raw.akdUserAgent
@@ -37,7 +34,7 @@ index 07a023b..0f5025f 100644
          _clientInfo.setValue(clientInfo)
          return clientInfo
      }
-@@ -168,7 +194,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
+@@ -168,7 +191,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
          var request = HTTPRequest(url: endpointURL)
          request.method = .post
          request.headerFields = [
@@ -46,7 +43,7 @@ index 07a023b..0f5025f 100644
              .acceptLanguage: "en_US",
              .init(AnisetteData.localUserIDKey)!: self.localUserID,
          ]
-@@ -178,7 +204,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
+@@ -178,7 +201,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
              request.headerFields[.init(key)!] = value
          }
  
@@ -58,7 +55,7 @@ index 07a023b..0f5025f 100644
          return try GrandSlamOperationDecoder<Response>.decode(data: response)
      }
 diff --git a/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift b/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
-index 8ffc29f..fe48758 100644
+index 8ffc29f..f847ea6 100644
 --- a/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
 +++ b/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
 @@ -1,16 +1,35 @@
@@ -106,7 +103,7 @@ index 8ffc29f..fe48758 100644
      }
  
      static let decoder: JSONDecoder = {
-@@ -27,14 +46,41 @@ struct OmnisetteADIProvider: RawADIProvider {
+@@ -27,14 +46,38 @@ struct OmnisetteADIProvider: RawADIProvider {
          return encoder
      }()
  
@@ -125,9 +122,6 @@ index 8ffc29f..fe48758 100644
 +                return result
 +            } catch {
 +                lastError = error
-+                FileHandle.standardError.write(Data(
-+                    "[xtool] anisette server \(url.host ?? url.absoluteString) failed, trying next...\n".utf8
-+                ))
 +            }
 +        }
 +        throw lastError ?? URLError(.cannotConnectToHost)
@@ -151,7 +145,7 @@ index 8ffc29f..fe48758 100644
          let clientInfo = try Self.decoder.decode(ClientInfo.self, from: body)
          return ClientInfoWithUserAgent(
              clientInfo: clientInfo.clientInfo,
-@@ -43,15 +89,17 @@ struct OmnisetteADIProvider: RawADIProvider {
+@@ -43,15 +86,17 @@ struct OmnisetteADIProvider: RawADIProvider {
      }
  
      func startProvisioning(spim: Data, userID: UUID) async throws -> (RawADIProvisioningSession, Data) {
@@ -178,7 +172,7 @@ index 8ffc29f..fe48758 100644
      }
  
      func requestOTP(
-@@ -76,14 +124,18 @@ struct OmnisetteADIProvider: RawADIProvider {
+@@ -76,14 +121,18 @@ struct OmnisetteADIProvider: RawADIProvider {
              }
          }
  
@@ -226,10 +220,10 @@ index d3dd5fd..ce4efad 100644
          case .get:
 diff --git a/Sources/XKit/GrandSlam/GrandSlamRetry.swift b/Sources/XKit/GrandSlam/GrandSlamRetry.swift
 new file mode 100644
-index 0000000..7c17af6
+index 0000000..88019d9
 --- /dev/null
 +++ b/Sources/XKit/GrandSlam/GrandSlamRetry.swift
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,26 @@
 +import Foundation
 +
 +/// Retries an operation when Apple's GrandSlam edge answers with a
@@ -251,9 +245,6 @@ index 0000000..7c17af6
 +                    && attempt < maxAttempts - 1 {
 +                attempt += 1
 +                let wait = min(attempt * 3, 15)
-+                FileHandle.standardError.write(Data(
-+                    "[xtool] HTTP \(error.status.code) from Apple, retry \(attempt)/\(maxAttempts - 1) in \(wait)s...\n".utf8
-+                ))
 +                try await Task.sleep(for: .seconds(wait))
 +            }
 +        }

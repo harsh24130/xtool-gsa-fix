@@ -61,9 +61,6 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 return result
             } catch {
                 lastError = error
-                FileHandle.standardError.write(Data(
-                    "[xtool] anisette server \(url.host ?? url.absoluteString) failed, trying next...\n".utf8
-                ))
             }
         }
         throw lastError ?? URLError(.cannotConnectToHost)

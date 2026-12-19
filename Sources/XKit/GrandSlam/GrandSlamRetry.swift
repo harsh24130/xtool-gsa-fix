@@ -19,9 +19,6 @@ enum GrandSlamRetry {
                     && attempt < maxAttempts - 1 {
                 attempt += 1
                 let wait = min(attempt * 3, 15)
-                FileHandle.standardError.write(Data(
-                    "[xtool] HTTP \(error.status.code) from Apple, retry \(attempt)/\(maxAttempts - 1) in \(wait)s...\n".utf8
-                ))
                 try await Task.sleep(for: .seconds(wait))
             }
         }

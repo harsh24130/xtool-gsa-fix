@@ -172,9 +172,6 @@ public struct ADIDataProvider: AnisetteDataProvider {
         if let override = env["XTL_CLIENT_INFO"], !override.isEmpty {
             sanitized = override
         }
-        FileHandle.standardError.write(Data(
-            "[xtool] client-info: \(sanitized)\n".utf8
-        ))
         let clientInfo = ClientInfoWithUserAgent(
             clientInfo: sanitized,
             akdUserAgent: env["XTL_USER_AGENT"] ?? raw.akdUserAgent
