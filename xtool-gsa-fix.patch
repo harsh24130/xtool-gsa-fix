@@ -1,0 +1,277 @@
+diff --git a/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift b/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
+index 07a023b..0f5025f 100644
+--- a/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
++++ b/Sources/XKit/GrandSlam/Anisette/ADIDataProvider.swift
+@@ -152,7 +152,33 @@ public struct ADIDataProvider: AnisetteDataProvider {
+ 
+     private func clientInfo() async throws -> ClientInfoWithUserAgent {
+         if let clientInfo = _clientInfo.value { return clientInfo }
+-        let clientInfo = try await rawProvider.clientInfo()
++        let raw = try await rawProvider.clientInfo()
++        // Apple's GrandSlam edge drops requests whose client info names
++        // the OS "<macOS;...>" or the client "com.apple.dt.Xcode" with an
++        // HTML 503/403 before credentials are checked. Native macOS
++        // reports "<Mac OS X;...>" and "com.apple.akd/1.0", so rewrite
++        // those tokens if an anisette server ever serves the blocked
++        // spellings.
++        var sanitized = raw.clientInfo
++            .replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
++        sanitized = sanitized.replacingOccurrences(
++            of: #"com\.apple\.dt\.Xcode(/[0-9.]+)?"#,
++            with: "com.apple.akd/1.0",
++            options: .regularExpression
++        )
++        // Allow overriding the reported identity for diagnosis, e.g.
++        // XTL_CLIENT_INFO='<Mac15,7> <Mac OS X;15.8.1;24H32> <com.apple.AuthKit/1 (com.apple.akd/1.0)>'
++        let env = ProcessInfo.processInfo.environment
++        if let override = env["XTL_CLIENT_INFO"], !override.isEmpty {
++            sanitized = override
++        }
++        FileHandle.standardError.write(Data(
++            "[xtool] client-info: \(sanitized)\n".utf8
++        ))
++        let clientInfo = ClientInfoWithUserAgent(
++            clientInfo: sanitized,
++            akdUserAgent: env["XTL_USER_AGENT"] ?? raw.akdUserAgent
++        )
+         _clientInfo.setValue(clientInfo)
+         return clientInfo
+     }
+@@ -168,7 +194,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
+         var request = HTTPRequest(url: endpointURL)
+         request.method = .post
+         request.headerFields = [
+-            .contentType: "text/x-xml-plist",
++            .contentType: "text/xml",
+             .acceptLanguage: "en_US",
+             .init(AnisetteData.localUserIDKey)!: self.localUserID,
+         ]
+@@ -178,7 +204,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
+             request.headerFields[.init(key)!] = value
+         }
+ 
+-        let (_, response) = try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
++        let (_, response) = try await GrandSlamRetry.run {
++            try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
++        }
+ 
+         return try GrandSlamOperationDecoder<Response>.decode(data: response)
+     }
+diff --git a/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift b/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
+index 8ffc29f..fe48758 100644
+--- a/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
++++ b/Sources/XKit/GrandSlam/Anisette/OmnisetteADIProvider.swift
+@@ -1,16 +1,35 @@
+ import Foundation
+ import Dependencies
+-
+-struct OmnisetteADIProvider: RawADIProvider {
++import ConcurrencyExtras
++
++// Mac anisette (Omnisette v3) provider with automatic server fallback.
++//
++// Apple only accepts GrandSlam login with Mac-generated anisette data;
++// Android-generated data is refused with environment mismatch (-29003)
++// or -80045/-80046. The public Mac servers go down independently
++// (observed 502s from mac-ani.jkcoxson.com and new.ani.sidestore.io on
++// 2026-12-19), so try each known Mac server in turn instead of
++// depending on a single one. XTL_ANISETTE_URL pins one server.
++final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
+     @Dependency(\.httpClient) private var client
+ 
+-    // should implement v3 of https://github.com/SideStore/omnisette-server
+-    // list: https://servers.sidestore.io/servers.json
+-    private let url: URL
+-    init(
+-        url: URL = URL(string: "https://mac-ani.jkcoxson.com")!
+-    ) {
+-        self.url = url
++    private static let macServers = [
++        "https://mac-ani.jkcoxson.com",
++        "https://new.ani.sidestore.io",
++        "https://ani3.stikstore.app",
++    ]
++
++    private let urls: [URL]
++    private let currentIndex = LockIsolated(0)
++
++    init() {
++        if let override = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"],
++           let overrideURL = URL(string: override),
++           overrideURL.scheme == "https" {
++            urls = [overrideURL]
++        } else {
++            urls = Self.macServers.compactMap { URL(string: $0) }
++        }
+     }
+ 
+     static let decoder: JSONDecoder = {
+@@ -27,14 +46,41 @@ struct OmnisetteADIProvider: RawADIProvider {
+         return encoder
+     }()
+ 
++    // Run `operation` against the current server; on failure move to
++    // the next server and try again, once per server.
++    private func withFallback<T>(
++        _ operation: (URL) async throws -> T
++    ) async throws -> T {
++        var lastError: Error?
++        for offset in 0..<urls.count {
++            let index = (currentIndex.value + offset) % urls.count
++            let url = urls[index]
++            do {
++                let result = try await operation(url)
++                currentIndex.setValue(index)
++                return result
++            } catch {
++                lastError = error
++                FileHandle.standardError.write(Data(
++                    "[xtool] anisette server \(url.host ?? url.absoluteString) failed, trying next...\n".utf8
++                ))
++            }
++        }
++        throw lastError ?? URLError(.cannotConnectToHost)
++    }
++
+     func clientInfo() async throws -> ClientInfoWithUserAgent {
+         struct ClientInfo: Decodable {
+             let clientInfo: String
+             let userAgent: String
+         }
+-        let body = try await client.makeRequest(
+-            HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
+-        ).body
++        let body = try await withFallback { url in
++            try await GrandSlamRetry.run(maxAttempts: 3) {
++                try await client.makeRequest(
++                    HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
++                ).body
++            }
++        }
+         let clientInfo = try Self.decoder.decode(ClientInfo.self, from: body)
+         return ClientInfoWithUserAgent(
+             clientInfo: clientInfo.clientInfo,
+@@ -43,15 +89,17 @@ struct OmnisetteADIProvider: RawADIProvider {
+     }
+ 
+     func startProvisioning(spim: Data, userID: UUID) async throws -> (RawADIProvisioningSession, Data) {
+-        var url = url.appendingPathComponent("v3/provisioning_session")
+-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+-        components.scheme = components.scheme == "http" ? "ws" : "wss"
+-        url = components.url!
+-
+-        let task = try await client.makeWebSocket(url: url)
+-        let connection = OmnisetteProvisioningSession(task: task)
+-        let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
+-        return (connection, cpim)
++        try await withFallback { baseURL in
++            var url = baseURL.appendingPathComponent("v3/provisioning_session")
++            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
++            components.scheme = components.scheme == "http" ? "ws" : "wss"
++            url = components.url!
++
++            let task = try await client.makeWebSocket(url: url)
++            let connection = OmnisetteProvisioningSession(task: task)
++            let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
++            return (connection, cpim)
++        }
+     }
+ 
+     func requestOTP(
+@@ -76,14 +124,18 @@ struct OmnisetteADIProvider: RawADIProvider {
+             }
+         }
+ 
+-        var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
+-        request.method = .post
+-        request.headerFields[.contentType] = "application/json"
+         let body = try Self.encoder.encode(Request(
+             identifier: userID.rawBytes,
+             adiPb: provisioningInfo
+         ))
+-        let response = try await client.makeRequest(request, body: body).body
++        let response = try await withFallback { url in
++            var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
++            request.method = .post
++            request.headerFields[.contentType] = "application/json"
++            return try await GrandSlamRetry.run(maxAttempts: 3) {
++                try await client.makeRequest(request, body: body).body
++            }
++        }
+         let decoded = try Self.decoder.decode(Response.self, from: response)
+         if let rinfo = UInt64(decoded.rinfo) {
+             routingInfo = rinfo
+diff --git a/Sources/XKit/GrandSlam/GrandSlamClient.swift b/Sources/XKit/GrandSlam/GrandSlamClient.swift
+index d3dd5fd..ce4efad 100644
+--- a/Sources/XKit/GrandSlam/GrandSlamClient.swift
++++ b/Sources/XKit/GrandSlam/GrandSlamClient.swift
+@@ -21,12 +21,17 @@ struct GrandSlamClient: Sendable {
+     init() {}
+ 
+     func send<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
++        // Fresh anisette data is fetched for each attempt.
++        try await GrandSlamRetry.run(maxAttempts: 6) { try await sendOnce(request) }
++    }
++
++    private func sendOnce<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
+         let anisetteData = try await anisetteDataProvider.fetchAnisetteData()
+         let url = try await lookupManager.fetchURL(forEndpoint: R.endpoint)
+ 
+         let content = request.content(anisetteData: anisetteData)
+         var httpRequest = HTTPRequest(method: content.httpMethod, url: url)
+-        httpRequest.headerFields[.contentType] = "text/x-xml-plist"
++        httpRequest.headerFields[.contentType] = "text/xml"
+         httpRequest.headerFields[.init(DeviceInfo.clientInfoKey)!] = anisetteData.deviceInfo.clientInfo
+         let body: Data? = switch content {
+         case .get:
+diff --git a/Sources/XKit/GrandSlam/GrandSlamRetry.swift b/Sources/XKit/GrandSlam/GrandSlamRetry.swift
+new file mode 100644
+index 0000000..7c17af6
+--- /dev/null
++++ b/Sources/XKit/GrandSlam/GrandSlamRetry.swift
+@@ -0,0 +1,29 @@
++import Foundation
++
++/// Retries an operation when Apple's GrandSlam edge answers with a
++/// transient 502/503/504 (see xtool#523). Those responses are an HTML
++/// error page sent before the request is processed, so replaying the
++/// request is safe for the idempotent lookup/init/provisioning calls
++/// this is used for.
++enum GrandSlamRetry {
++    static func run<T>(
++        maxAttempts: Int = 10,
++        _ operation: sending () async throws -> T
++    ) async throws -> T {
++        var attempt = 0
++        while true {
++            do {
++                return try await operation()
++            } catch let error as HTTPResponseError
++                where [502, 503, 504].contains(error.status.code)
++                    && attempt < maxAttempts - 1 {
++                attempt += 1
++                let wait = min(attempt * 3, 15)
++                FileHandle.standardError.write(Data(
++                    "[xtool] HTTP \(error.status.code) from Apple, retry \(attempt)/\(maxAttempts - 1) in \(wait)s...\n".utf8
++                ))
++                try await Task.sleep(for: .seconds(wait))
++            }
++        }
++    }
++}
+diff --git a/Sources/XKit/GrandSlam/Lookup/GrandSlamLookupManager.swift b/Sources/XKit/GrandSlam/Lookup/GrandSlamLookupManager.swift
+index 6354073..38e0908 100644
+--- a/Sources/XKit/GrandSlam/Lookup/GrandSlamLookupManager.swift
++++ b/Sources/XKit/GrandSlam/Lookup/GrandSlamLookupManager.swift
+@@ -42,7 +42,10 @@ actor GrandSlamLookupManager {
+             request.headerFields[.init(key)!] = value
+         }
+ 
+-        let (_, body) = try await httpClient.makeRequest(request, ephemeral: true)
++        let client = httpClient
++        let (_, body) = try await GrandSlamRetry.run {
++            try await client.makeRequest(request, ephemeral: true)
++        }
+ 
+         return try self.decoder.decode(Response.self, from: body).urls
+     }
