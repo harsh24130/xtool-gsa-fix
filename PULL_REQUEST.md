@@ -29,6 +29,10 @@ This change, verified end-to-end with a real Apple ID login + 2FA on
    serves the spellings Apple's edge drops with 503.
 4. **Content-Type**: send `text/xml` instead of `text/x-xml-plist`
    for GrandSlam and provisioning requests.
+5. **Bound WebSocket upgrades**: cancel an anisette-server upgrade after
+   30 seconds so the existing server fallback can proceed.
+6. **Auth status errors**: use the throwing optional-token lookup so
+   storage read failures are reported instead of appearing logged out.
 
 Notes for reviewers:
 - Retry counts are bounded (6 for GrandSlam operations, 3 per

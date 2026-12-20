@@ -266,3 +266,46 @@ index 6354073..38e0908 100644
  
          return try self.decoder.decode(Response.self, from: body).urls
      }
+diff --git a/Sources/XKit/HTTPClientProtocol/URLSession+HTTP.swift b/Sources/XKit/HTTPClientProtocol/URLSession+HTTP.swift
+--- a/Sources/XKit/HTTPClientProtocol/URLSession+HTTP.swift
++++ b/Sources/XKit/HTTPClientProtocol/URLSession+HTTP.swift
+@@ -89,3 +89,30 @@
+         task.resume()
+-        let code = await event.first { _ in true } ?? nil
++        let code: URLSessionWebSocketTask.CloseCode?
++        do {
++            code = try await withTaskCancellationHandler {
++                try await withThrowingTaskGroup(
++                    of: URLSessionWebSocketTask.CloseCode?.self
++                ) { group in
++                    group.addTask {
++                        await event.first { _ in true } ?? nil
++                    }
++                    group.addTask {
++                        try await Task.sleep(for: .seconds(30))
++                        task.cancel(with: .goingAway, reason: nil)
++                        throw URLError(.timedOut)
++                    }
++                    defer { group.cancelAll() }
++                    guard let code = try await group.next() else {
++                        throw CancellationError()
++                    }
++                    return code
++                }
++            } onCancel: {
++                task.cancel(with: .goingAway, reason: nil)
++            }
++        } catch {
++            task.cancel(with: .goingAway, reason: nil)
++            throw error
++        }
++        try Task.checkCancellation()
+         if let code { throw Errors.webSocketClosed(code) }
+diff --git a/Sources/XToolSupport/AuthCommand.swift b/Sources/XToolSupport/AuthCommand.swift
+--- a/Sources/XToolSupport/AuthCommand.swift
++++ b/Sources/XToolSupport/AuthCommand.swift
+@@ -199,3 +199,3 @@
+     func run() async throws {
+-        if let token = try? AuthToken.saved() {
++        if let token = try AuthToken.savedIfPresent() {
+             d.out.print("Logged in.\n\(token)")
